@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 470" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="11">
+  <rect width="860" height="470" fill="#faf8f4"/>
+  <text x="76" y="26" font-size="12.5" font-weight="600" fill="#181715">Exact One-Sided McNemar Promotion Boundaries vs. 12 Evaluated Submissions (Split B, n = 145)</text>
+  <line x1="76" y1="412.0" x2="820" y2="412.0" stroke="#e5dfd4" stroke-width="1"/>
+  <text x="66" y="416.0" text-anchor="end" fill="#5c5952">0</text>
+  <line x1="76" y1="342.0" x2="820" y2="342.0" stroke="#e5dfd4" stroke-width="1"/>
+  <text x="66" y="346.0" text-anchor="end" fill="#5c5952">5</text>
+  <line x1="76" y1="272.0" x2="820" y2="272.0" stroke="#e5dfd4" stroke-width="1"/>
+  <text x="66" y="276.0" text-anchor="end" fill="#5c5952">10</text>
+  <line x1="76" y1="202.0" x2="820" y2="202.0" stroke="#e5dfd4" stroke-width="1"/>
+  <text x="66" y="206.0" text-anchor="end" fill="#5c5952">15</text>
+  <line x1="76" y1="132.0" x2="820" y2="132.0" stroke="#e5dfd4" stroke-width="1"/>
+  <text x="66" y="136.0" text-anchor="end" fill="#5c5952">20</text>
+  <line x1="76" y1="62.0" x2="820" y2="62.0" stroke="#e5dfd4" stroke-width="1"/>
+  <text x="66" y="66.0" text-anchor="end" fill="#5c5952">25</text>
+  <line x1="76.0" y1="48" x2="76.0" y2="412" stroke="#ece7dd" stroke-width="1"/>
+  <text x="76.0" y="432" text-anchor="middle" fill="#5c5952">0</text>
+  <line x1="190.46" y1="48" x2="190.46" y2="412" stroke="#ece7dd" stroke-width="1"/>
+  <text x="190.46" y="432" text-anchor="middle" fill="#5c5952">2</text>
+  <line x1="304.92" y1="48" x2="304.92" y2="412" stroke="#ece7dd" stroke-width="1"/>
+  <text x="304.92" y="432" text-anchor="middle" fill="#5c5952">4</text>
+  <line x1="419.38" y1="48" x2="419.38" y2="412" stroke="#ece7dd" stroke-width="1"/>
+  <text x="419.38" y="432" text-anchor="middle" fill="#5c5952">6</text>
+  <line x1="533.85" y1="48" x2="533.85" y2="412" stroke="#ece7dd" stroke-width="1"/>
+  <text x="533.85" y="432" text-anchor="middle" fill="#5c5952">8</text>
+  <line x1="648.31" y1="48" x2="648.31" y2="412" stroke="#ece7dd" stroke-width="1"/>
+  <text x="648.31" y="432" text-anchor="middle" fill="#5c5952">10</text>
+  <line x1="762.77" y1="48" x2="762.77" y2="412" stroke="#ece7dd" stroke-width="1"/>
+  <text x="762.77" y="432" text-anchor="middle" fill="#5c5952">12</text>
+  <text x="448.0" y="456" text-anchor="middle" fill="#35322d" font-weight="500">Losses vs. Frozen Base G₀ (L)</text>
+  <text x="22" y="230.0" text-anchor="middle" fill="#35322d" font-weight="500" transform="rotate(-90 22 230.0)">Wins vs. Frozen Base G₀ (W)</text>
+  <line x1="76.0" y1="412.0" x2="820.0" y2="230.0" stroke="#8c867b" stroke-dasharray="4 4" stroke-width="1.2"/>
+  <text x="739.88" y="260.8" fill="#5c5952" font-size="10">W = L (Δ = 0)</text>
+  <path d="M 76.0 342.0 L 133.23 342.0 L 133.23 314.0 L 190.46 314.0 L 190.46 286.0 L 247.69 286.0 L 247.69 272.0 L 304.92 272.0 L 304.92 244.0 L 362.15 244.0 L 362.15 230.0 L 419.38 230.0 L 419.38 202.0 L 476.62 202.0 L 476.62 188.0 L 533.85 188.0 L 533.85 160.0 L 591.08 160.0 L 591.08 146.0 L 648.31 146.0 L 648.31 132.0 L 705.54 132.0 L 705.54 104.0 L 762.77 104.0 L 762.77 90.0" fill="none" stroke="#9f6b22" stroke-width="1.5" stroke-dasharray="5 3"/>
+  <text x="545.29" y="153.0" fill="#9f6b22" font-size="10">Naive p &lt; 0.05 (15:6)</text>
+  <path d="M 76.0 300.0 L 133.23 300.0 L 133.23 258.0 L 190.46 258.0 L 190.46 230.0 L 247.69 230.0 L 247.69 202.0 L 304.92 202.0 L 304.92 174.0 L 362.15 174.0 L 362.15 146.0 L 419.38 146.0 L 419.38 118.0 L 476.62 118.0 L 476.62 104.0 L 533.85 104.0 L 533.85 76.0 L 591.08 76.0 L 591.08 48.0" fill="none" stroke="#1b5e57" stroke-width="1.6" stroke-dasharray="3 3"/>
+  <text x="465.17" y="97.0" fill="#1b5e57" font-size="10">S1 α = 0.00417 (21:6)</text>
+  <path d="M 76.0 272.0 L 133.23 272.0 L 133.23 230.0 L 190.46 230.0 L 190.46 188.0 L 247.69 188.0 L 247.69 160.0 L 304.92 160.0 L 304.92 132.0 L 362.15 132.0 L 362.15 104.0 L 419.38 104.0 L 419.38 76.0 L 476.62 76.0 L 476.62 48.0" fill="none" stroke="#b83b24" stroke-width="2.2"/>
+  <text x="201.91" y="180.0" fill="#b83b24" font-weight="600" font-size="10.5">S2–3 FWER Gate α = 0.00104 (needs 24W : 6L)</text>
+  <line x1="419.38" y1="202.0" x2="419.38" y2="76.0" stroke="#b83b24" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <text x="428.38" y="139.0" fill="#b83b24" font-weight="600" font-size="10.5">−9 wins short at L=6 (38× in p)</text>
+  <circle cx="591.08" cy="286.0" r="3.6" fill="#faf8f4" stroke="#5c5952" stroke-width="1.8"/>
+  <circle cx="705.54" cy="328.0" r="3.6" fill="#faf8f4" stroke="#5c5952" stroke-width="1.8"/>
+  <circle cx="762.77" cy="300.0" r="3.6" fill="#faf8f4" stroke="#5c5952" stroke-width="1.8"/>
+  <circle cx="591.08" cy="300.0" r="3.6" fill="#faf8f4" stroke="#5c5952" stroke-width="1.8"/>
+  <circle cx="362.15" cy="342.0" r="3.6" fill="#faf8f4" stroke="#5c5952" stroke-width="1.8"/>
+  <circle cx="419.38" cy="314.0" r="3.6" fill="#faf8f4" stroke="#5c5952" stroke-width="1.8"/>
+  <text x="426.38" y="318.0" fill="#5c5952" font-size="9.5">×2</text>
+  <circle cx="476.62" cy="286.0" r="3.6" fill="#faf8f4" stroke="#5c5952" stroke-width="1.8"/>
+  <circle cx="533.85" cy="314.0" r="4.4" fill="#1b5e57" stroke="#1b5e57" stroke-width="1.8"/>
+  <circle cx="419.38" cy="286.0" r="4.4" fill="#1b5e57" stroke="#1b5e57" stroke-width="1.8"/>
+  <text x="427.38" y="299.0" fill="#1b5e57" font-size="10">E-0013 (9:6)</text>
+  <circle cx="419.38" cy="202.0" r="5.8" fill="#b83b24" stroke="#b83b24" stroke-width="1.8"/>
+  <text x="429.38" y="206.0" fill="#181715" font-weight="600" font-size="11">E-0014 (115/145, +6.21 pp, 15W:6L, p=0.0392)</text>
+  <circle cx="419.38" cy="272.0" r="4.4" fill="#1b5e57" stroke="#1b5e57" stroke-width="1.8"/>
+  <text x="427.38" y="264.0" fill="#1b5e57" font-size="10">E-0015 (10:6)</text>
+</svg>

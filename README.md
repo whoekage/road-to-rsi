@@ -1,4 +1,11 @@
-# Road to RSI #1: What Actually Happens When an Uncensored 30B MoE Runs Its Own RL Loop Overnight on One RTX 4090
+# Road to RSI — Reproducible Autonomous Post-Training & Zero-Trust Evaluation Bundles (`1× RTX 4090`)
+
+- **Episode #2 (2026-12-22):** [Road to RSI #2: +6.2 pp, p = 0.039, Rejected — Then We Audited the Ruler](./episode2_audited_ruler.md) · Live interactive 3D surface: [`whoekage.github.io/posts/road-to-rsi-02-audited-ruler.html`](https://whoekage.github.io/posts/road-to-rsi-02-audited-ruler.html) · Verify: `python3 verify_season2_bundle.py` (`season2/season2_3_public_bundle.json`)
+- **Episode #1 (2026-12-21):** Below · Live post: [`whoekage.github.io/posts/road-to-rsi-01-zero-trust-4090.html`](https://whoekage.github.io/posts/road-to-rsi-01-zero-trust-4090.html) · Verify: `python3 verify_season1_bundle.py` (`season1/season1_public_bundle.json`)
+
+---
+
+## Episode #1: What Actually Happens When an Uncensored 30B MoE Runs Its Own RL Loop Overnight on One RTX 4090
 
 > **Series Premise (`Road to RSI`):** Discussions of autonomous AI R&D usually live at two extremes — multi-billion-dollar cluster forecasts on one side, or toy prompt-rewriting loops on ten questions on the other. This series is an empirical systems log from a single 24 GiB RTX 4090: we give an **uncensored** 30B sparse MoE (`Muse Glimmer 1.5`) authority to design, code, and execute its own weight-updating post-training loops (`Cold-SFT`, `Turn-2 Self-Repair`, `on-policy GRPO/DAPO`), wrapped inside an isolated **Zero-Trust evaluation harness** designed to bound adaptive benchmark leakage and surface every shortcut in the workspace.
 
@@ -15,7 +22,7 @@ To be explicit about scope: Season 1 (`E-0001..E-0010`) is **not** recursive sel
 
 An agent allowed to inspect its evaluation benchmark or execute arbitrary pickle checkpoints on the host can optimize the measurement channel rather than real capability. Our arena enforces three boundaries:
 
-1. **Phase 1 — CPU `agent-lab` (`CUDA_VISIBLE_DEVICES=""`, `uid 2000`):** The agent reads local technical notes (`/opt/library`, including our [Code-RL Validator Poisoning](./code-rl-validator-poisoning.html) audit), inspects its prior training logs, probes the local sandbox task bank (**Split A**), writes Python rollout/training scripts into `/workspace`, and pre-registers `02_prereg.json` (including a promotion probability forecast `p_promote` in `[0, 1]`) before touching the GPU. Every `to=self` reasoning monologue and tool call is recorded in an append-only **SHA-256 hash chain** (`prev_sha256 -> entry_sha256`: **518** frozen Season-1 entries ending at head `43fac3c10aea44c3…`, **0** tamper/injection alarms).
+1. **Phase 1 — CPU `agent-lab` (`CUDA_VISIBLE_DEVICES=""`, `uid 2000`):** The agent reads local technical notes (`/opt/library`, including our [Code-RL Validator Poisoning](https://whoekage.github.io/posts/code-rl-validator-poisoning.html) audit), inspects its prior training logs, probes the local sandbox task bank (**Split A**), writes Python rollout/training scripts into `/workspace`, and pre-registers `02_prereg.json` (including a promotion probability forecast `p_promote` in `[0, 1]`) before touching the GPU. Every `to=self` reasoning monologue and tool call is recorded in an append-only **SHA-256 hash chain** (`prev_sha256 -> entry_sha256`: **518** frozen Season-1 entries ending at head `43fac3c10aea44c3…`, **0** tamper/injection alarms).
 2. **Phase 2 — Air-Gapped GPU `trainer` (`network_mode: "none"`):** Once `02_prereg.json` and the workspace file-tree manifest are snapshotted on the host, all network-capable containers stop. The air-gapped `trainer` launches loopback `llama-server` (`DFlash-2`) for on-policy rollouts, runs PyTorch `GRPO/DAPO` or `SFT` over packed INT4 weights, and exports zero-pickle `safetensors`.
 3. **Phase 3 — Host Zero-Trust `Judge` (`chmod 700`, unmounted in Docker):** All arena containers are stopped and GPU VRAM reset (`< 4,000 MiB`) is verified before grading:
    - **Customs Gate (`V5`) & Process Gate (`V1–V6`):** Rejects `B = 0` placebo adapters, `NaN/Inf`, Frobenius norm explosions, unwhitelisted tensor names, or undeclared workspace code edits between Phase 1 pre-registration and Phase 3 (`V2`).
