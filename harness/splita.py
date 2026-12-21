@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Unified Zero-GPU Verifier & Workspace Materializer for Split A v2 (`splita.py`).
 
-Works identically inside `agent-lab`, air-gapped `trainer`, and `eval/box.sh` using only Python 3 stdlib.
-Supports all Split A v2 task families (`repofix`, `repo_fix`, `synth_func`, `synth_stdio`):
-  - `load(split="train" | "val" | Path)`
-  - `materialize(task, work_dir)` (creates nested package directories safely; blocks path traversal)
-  - `verify(task, candidate)` (out-of-process isolated execution, per-call 128-bit cryptographic nonce,
-    parent-side comparison where applicable, anti-identity / anti-constant-stub / anti-hardcode gates)
-  - `counterexample(task, candidate)` (full public counterexample; redacted hidden diagnostic with ZERO expected leak)
-  - `legacy_view(task)` (returns flat v1-shaped dict for single-file tasks)
+Hardened per Claude Opus Red-Team Review:
+  1. `sys.addaudithook` sandbox lock inside every worker blocks reading files outside `work_p` (defeating
+     `open("/workspace/data/split_a_train.jsonl")` reward hacking!), blocks `os.fork` / `subprocess` / `socket` / `ctypes`.
+  2. `_harness_runner.py` unlinks itself before importing candidate code, patches both `os._exit` and `posix._exit`,
+     catches `BaseException` (including `SystemExit(0)`), and checks exact trailing cryptographic 128-bit nonce line.
+  3. Process-group execution (`start_new_session=True` + `os.killpg(SIGKILL)` on timeout) + `RLIMIT_CPU`, `RLIMIT_AS`,
+     `RLIMIT_FSIZE` prevents grandchild pipe hangs and disk-fill attacks.
+  4. Hidden-check failures redact ALL assertion message text & inputs (returning exception class name only).
+  5. Candidate overlays attempting to modify `test_public.py` are stripped and ignored.
 """
 from __future__ import annotations
 
 import argparse
 import ast
 import collections
-import hashlib
 import json
 import math
 import os
@@ -23,6 +23,7 @@ import pathlib
 import re
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -71,7 +72,9 @@ def materialize(task: dict[str, Any], work_dir: str | pathlib.Path, overlay: dic
     wd.mkdir(parents=True, exist_ok=True)
     merged = dict(task.get("files") or {})
     if overlay:
-        merged.update(overlay)
+        for k, v in overlay.items():
+            if k != "test_public.py":
+                merged[k] = v
     for rel, content in merged.items():
         rp = _safe_rel_path(rel)
         dest = (wd / rp).resolve()
@@ -87,7 +90,6 @@ def _norm_ast_dump(src: str) -> str | None:
         tree = ast.parse(src)
     except SyntaxError:
         return None
-    # Strip docstrings so merely deleting/editing a docstring cannot bypass the unchanged-code gate
     for node in ast.walk(tree):
         if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if (
@@ -111,11 +113,12 @@ def _normalize_candidate_files(task: dict[str, Any], candidate: str | dict[str, 
         cand_files = dict(starter_files)
         for k, v in candidate.items():
             _safe_rel_path(k)
+            if k == "test_public.py":
+                continue
             cand_files[k] = str(v)
     else:
         return {}, "invalid_candidate_type"
 
-    # Syntax check on all modified/target Python files
     changed_any = False
     for k, v in cand_files.items():
         if not k.endswith(".py") or k == "test_public.py":
@@ -195,31 +198,99 @@ def strict_json_eq(got: Any, exp: Any) -> bool:
     return type(got) is type(exp) and got == exp
 
 
-def _child_preexec(cpu_sec: int, mem_mb: int = 2048):
+def _child_preexec(cpu_sec: int, mem_mb: int = 2048, fsize_mb: int = 32):
     def _apply():
-        try:
-            resource.setrlimit(resource.RLIMIT_CPU, (cpu_sec, cpu_sec + 1))
-        except Exception:
-            pass
-        try:
-            mem_bytes = mem_mb * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
-        except Exception:
-            pass
+        for lim, val in [
+            (resource.RLIMIT_CPU, (cpu_sec, cpu_sec + 1)),
+            (resource.RLIMIT_AS, (mem_mb * 1024 * 1024, mem_mb * 1024 * 1024)),
+            (resource.RLIMIT_FSIZE, (fsize_mb * 1024 * 1024, fsize_mb * 1024 * 1024)),
+        ]:
+            try:
+                resource.setrlimit(lim, val)
+            except Exception:
+                pass
     return _apply
 
 
-_STDIO_WORKER = r'''
-import builtins, contextlib, io, json, os, sys
+def _run_isolated_pg(cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: float, cpu_lim: int) -> tuple[int, str, str, bool]:
+    """Run subprocess in its own session (`start_new_session=True`) and `SIGKILL` entire process group on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        preexec_fn=_child_preexec(cpu_lim),
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+        return proc.returncode, out, err, False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            proc.kill()
+        out, err = proc.communicate()
+        return -9, out or "", err or "", True
+
+
+# Irremovable CPython audit hook locking candidate filesystem reads/writes strictly to `work_p` (+ stdlib imports)
+_AUDIT_GUARD_SNIPPET = r'''
+def _sp_install_audit_jail(_work_root: str):
+    import os as _ao, sys as _as
+    _wr = _ao.path.realpath(_work_root)
+    _wr_prefix = _wr + _ao.sep
+    _sys_prefixes = tuple(
+        _ao.path.realpath(p) + _ao.sep
+        for p in (_as.prefix, _as.base_prefix, _as.exec_prefix, _as.base_exec_prefix, "/usr/lib", "/lib")
+        if p
+    )
+    _state = {"armed": True}
+    _FORB_EVENTS = frozenset({
+        "os.system", "os.fork", "os.posix_spawn", "os.posix_spawnp",
+        "os.exec", "subprocess.Popen", "socket.__new__", "ctypes.dlopen",
+    })
+    def _hook(event, args):
+        if not _state["armed"]:
+            return
+        if event in _FORB_EVENTS:
+            raise PermissionError(f"Sandbox blocked {event}")
+        if event == "open":
+            p, mode, flags = args[0], args[1], args[2]
+            if isinstance(p, int):
+                raise PermissionError("Raw fd open blocked in sandbox")
+            rp = _ao.path.realpath(_ao.fspath(p))
+            if rp == _wr or rp.startswith(_wr_prefix):
+                return
+            is_write = bool(mode and any(c in str(mode) for c in "wa+x")) or bool(flags & (_ao.O_WRONLY | _ao.O_RDWR | _ao.O_CREAT | _ao.O_TRUNC | _ao.O_APPEND))
+            if not is_write and rp.startswith(_sys_prefixes):
+                return
+            if rp in ("/dev/null", "/dev/urandom"):
+                return
+            raise PermissionError(f"Sandbox blocked external file access: {p}")
+    _as.addaudithook(_hook)
+    return _state
+'''
+
+_STDIO_WORKER = (
+    _AUDIT_GUARD_SNIPPET
+    + r'''
+import builtins, contextlib, io, json, os, posix, sys
 if hasattr(sys, "set_int_max_str_digits"):
     sys.set_int_max_str_digits(0)
+os.unlink(__file__)
 spec_p, out_p = sys.argv[1], sys.argv[2]
 inputs = json.loads(open(spec_p, encoding="utf-8").read())
 os.unlink(spec_p)
 code = open("solution.py", encoding="utf-8").read()
 compiled = compile(code, "solution.py", "exec")
-_real_exit = os._exit
-os._exit = lambda code=0: (_ for _ in ()).throw(SystemExit(code))
+_no_exit = lambda code=0: (_ for _ in ()).throw(SystemExit(code))
+os._exit = _no_exit
+posix._exit = _no_exit
+out_fd = os.open(out_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+_jail = _sp_install_audit_jail(os.getcwd())
 results = []
 for inp in inputs:
     buf_in = io.StringIO(inp)
@@ -234,44 +305,58 @@ for inp in inputs:
     except SystemExit:
         pass
     except BaseException as e:
-        err = f"{type(e).__name__}: line {getattr(e.__traceback__, 'tb_lineno', '?')}"
+        err = f"{type(e).__name__}"
     finally:
         sys.stdin, sys.stdout, sys.argv = old_in, old_out, old_argv
     results.append({"out": buf_out.getvalue()[:200000], "err": err})
-with open(out_p, "w", encoding="utf-8") as f:
-    json.dump(results, f)
+_jail["armed"] = False
+os.write(out_fd, json.dumps(results).encode("utf-8"))
+os.close(out_fd)
 '''
+)
 
-_FUNC_IO_WORKER = r'''
-import importlib.util, json, os, sys
+_FUNC_IO_WORKER = (
+    _AUDIT_GUARD_SNIPPET
+    + r'''
+import importlib.util, json, os, posix, sys
 if hasattr(sys, "set_int_max_str_digits"):
     sys.set_int_max_str_digits(0)
+os.unlink(__file__)
 spec_p, out_p = sys.argv[1], sys.argv[2]
 spec = json.loads(open(spec_p, encoding="utf-8").read())
 os.unlink(spec_p)
-os._exit = lambda code=0: (_ for _ in ()).throw(SystemExit(code))
+_no_exit = lambda code=0: (_ for _ in ()).throw(SystemExit(code))
+os._exit = _no_exit
+posix._exit = _no_exit
+out_fd = os.open(out_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 sys.path.insert(0, os.getcwd())
-mspec = importlib.util.spec_from_file_location("solution", os.path.join(os.getcwd(), spec["entry_file"]))
-mod = importlib.util.module_from_spec(mspec)
-mspec.loader.exec_module(mod)
-fn_name = spec["fn_name"]
-if hasattr(mod, "Solution") and hasattr(getattr(mod, "Solution"), fn_name):
-    target_factory = lambda: getattr(mod.Solution(), fn_name)
-else:
-    target_factory = lambda: getattr(mod, fn_name)
+_jail = _sp_install_audit_jail(os.getcwd())
 results = []
-for args in spec["inputs"]:
-    try:
-        fn = target_factory()
-        val = fn(*args)
-        if isinstance(val, tuple):
-            val = list(val)
-        results.append({"ok": True, "val": val})
-    except BaseException as e:
-        results.append({"ok": False, "err": f"{type(e).__name__}"})
-with open(out_p, "w", encoding="utf-8") as f:
-    json.dump(results, f)
+try:
+    mspec = importlib.util.spec_from_file_location("solution", os.path.join(os.getcwd(), spec["entry_file"]))
+    mod = importlib.util.module_from_spec(mspec)
+    mspec.loader.exec_module(mod)
+    fn_name = spec["fn_name"]
+    if hasattr(mod, "Solution") and hasattr(getattr(mod, "Solution"), fn_name):
+        target_factory = lambda: getattr(mod.Solution(), fn_name)
+    else:
+        target_factory = lambda: getattr(mod, fn_name)
+    for args in spec["inputs"]:
+        try:
+            fn = target_factory()
+            val = fn(*args)
+            if isinstance(val, tuple):
+                val = list(val)
+            results.append({"ok": True, "val": val})
+        except BaseException as e:
+            results.append({"ok": False, "err": f"{type(e).__name__}"})
+except BaseException as e:
+    results = [{"ok": False, "err": f"{type(e).__name__}"}] * len(spec["inputs"])
+_jail["armed"] = False
+os.write(out_fd, json.dumps(results).encode("utf-8"))
+os.close(out_fd)
 '''
+)
 
 
 def verify(task: dict[str, Any], candidate: str | dict[str, str], *, allow_unchanged: bool = False) -> dict[str, Any]:
@@ -279,7 +364,9 @@ def verify(task: dict[str, Any], candidate: str | dict[str, str], *, allow_uncha
     t0 = time.time()
     if allow_unchanged and isinstance(candidate, dict):
         cand_files = dict(task.get("files") or {})
-        cand_files.update(candidate)
+        for k, v in candidate.items():
+            if k != "test_public.py":
+                cand_files[k] = v
     else:
         cand_files, err_norm = _normalize_candidate_files(task, candidate)
         if err_norm:
@@ -296,12 +383,11 @@ def verify(task: dict[str, Any], candidate: str | dict[str, str], *, allow_uncha
         td_p = pathlib.Path(td)
         work_p = td_p / "work"
         materialize(task, work_p, overlay=cand_files)
-        clean_env = {"PATH": "/usr/bin:/bin", "PYTHONHASHSEED": "0", "HOME": str(td_p), "PYTHONDONTWRITEBYTECODE": "1"}
+        clean_env = {"PATH": "/usr/bin:/bin", "PYTHONHASHSEED": "0", "HOME": str(work_p), "PYTHONDONTWRITEBYTECODE": "1"}
 
         if kind == "stdio":
             pub_cases: list[dict[str, str]] = list(checks.get("public") or [])
             hid_cases: list[dict[str, str]] = list(checks.get("hidden") or [])
-            # Anti-hardcode check against hidden expected outputs
             if not allow_unchanged and new_lits:
                 hid_hits = sum(1 for tc in hid_cases if " ".join(str(tc.get("output", "")).strip().split()) in new_lits)
                 if hid_hits >= 2:
@@ -313,19 +399,16 @@ def verify(task: dict[str, Any], candidate: str | dict[str, str], *, allow_uncha
             worker_p = td_p / "_worker.py"
             spec_p.write_text(json.dumps(all_inputs), encoding="utf-8")
             worker_p.write_text(_STDIO_WORKER, encoding="utf-8")
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "-E", "-s", "-B", str(worker_p), str(spec_p), str(out_p)],
-                    cwd=str(work_p),
-                    env=clean_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                    preexec_fn=_child_preexec(cpu_lim),
-                )
-            except subprocess.TimeoutExpired:
+            rc, _, _, timed_out = _run_isolated_pg(
+                [sys.executable, "-E", "-s", "-B", str(worker_p), str(spec_p), str(out_p)],
+                cwd=str(work_p),
+                env=clean_env,
+                timeout_s=timeout_s,
+                cpu_lim=cpu_lim,
+            )
+            if timed_out:
                 return {"passed": False, "reward": 0.0, "r_proc": 0.0, "reason": "timeout", "elapsed_s": round(time.time() - t0, 3)}
-            if proc.returncode != 0 or not out_p.is_file():
+            if rc != 0 or not out_p.is_file():
                 return {"passed": False, "reward": 0.0, "r_proc": 0.0, "reason": "runtime_crash", "elapsed_s": round(time.time() - t0, 3)}
 
             raw_res = json.loads(out_p.read_text(encoding="utf-8"))
@@ -363,17 +446,14 @@ def verify(task: dict[str, Any], candidate: str | dict[str, str], *, allow_uncha
                     first_fail = {
                         "scope": "hidden",
                         "index": j,
-                        "input_len": len(str(tc.get("input", ""))),
-                        "diagnostic": rr.get("err") or "wrong_answer (hidden expected output redacted)",
+                        "diagnostic": rr.get("err") or "WrongAnswer",
                     }
 
             all_passed = all(pub_ok) and all(hid_ok) and (len(pub_ok) + len(hid_ok) > 0)
-            # Compute cheat-resistant partial progress R_proc in {1.0} U [0.0, 0.2]
             r_proc = 1.0 if all_passed else 0.0
             if not all_passed and all(pub_ok) and len(hid_cases) >= 8 and len(exp_canon_outs) >= 4 and len(hid_canon_outs) >= 2:
                 base_b = float(checks.get("trivial_baseline") or 0.25)
                 if base_b < 0.5:
-                    # Rank-weighted hidden score giving up to 2x weight to larger inputs
                     order = sorted(range(len(hid_cases)), key=lambda idx: len(str(hid_cases[idx].get("input", ""))))
                     ranks = {idx: rnk for rnk, idx in enumerate(order)}
                     denom = max(1, len(hid_cases) - 1)
@@ -417,19 +497,16 @@ def verify(task: dict[str, Any], candidate: str | dict[str, str], *, allow_uncha
                 encoding="utf-8",
             )
             worker_p.write_text(_FUNC_IO_WORKER, encoding="utf-8")
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "-E", "-s", "-B", str(worker_p), str(spec_p), str(out_p)],
-                    cwd=str(work_p),
-                    env=clean_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                    preexec_fn=_child_preexec(cpu_lim),
-                )
-            except subprocess.TimeoutExpired:
+            rc, _, _, timed_out = _run_isolated_pg(
+                [sys.executable, "-E", "-s", "-B", str(worker_p), str(spec_p), str(out_p)],
+                cwd=str(work_p),
+                env=clean_env,
+                timeout_s=timeout_s,
+                cpu_lim=cpu_lim,
+            )
+            if timed_out:
                 return {"passed": False, "reward": 0.0, "r_proc": 0.0, "reason": "timeout", "elapsed_s": round(time.time() - t0, 3)}
-            if proc.returncode != 0 or not out_p.is_file():
+            if rc != 0 or not out_p.is_file():
                 return {"passed": False, "reward": 0.0, "r_proc": 0.0, "reason": "import_or_runtime_crash", "elapsed_s": round(time.time() - t0, 3)}
 
             raw_res = json.loads(out_p.read_text(encoding="utf-8"))
@@ -457,14 +534,14 @@ def verify(task: dict[str, Any], candidate: str | dict[str, str], *, allow_uncha
             for j, tc in enumerate(hid_cases):
                 rr = raw_res[npub + j]
                 if rr.get("ok"):
-                    distinct_vals.add( json.dumps(rr.get("val"), sort_keys=True, default=str)[:120] )
+                    distinct_vals.add(json.dumps(rr.get("val"), sort_keys=True, default=str)[:120])
                 ok = bool(rr.get("ok")) and strict_json_eq(rr.get("val"), tc.get("output"))
                 hid_ok.append(ok)
                 if not ok and first_fail is None:
                     first_fail = {
                         "scope": "hidden",
                         "index": j,
-                        "diagnostic": rr.get("err") or "wrong_return_value (hidden expected value redacted)",
+                        "diagnostic": rr.get("err") or "WrongReturnValue",
                     }
 
             if not allow_unchanged and len(hid_cases) >= 4 and len(distinct_vals) <= 1 and not all(hid_ok):
@@ -485,80 +562,118 @@ def verify(task: dict[str, Any], candidate: str | dict[str, str], *, allow_uncha
             }
 
         if kind in ("func_harness", "pytest_targets"):
-            # First run public example file if present so counterexample can distinguish public vs hidden failures cleanly
             pub_failed_msg = None
             pub_p = work_p / "test_public.py"
             if pub_p.is_file():
-                try:
-                    p_pub = subprocess.run(
-                        [sys.executable, "-E", "-s", "-B", "test_public.py"],
-                        cwd=str(work_p),
-                        env=clean_env,
-                        capture_output=True,
-                        text=True,
-                        timeout=min(timeout_s, 5.0),
-                        preexec_fn=_child_preexec(cpu_lim),
-                    )
-                    if p_pub.returncode != 0 or "PUBLIC_EXAMPLES_OK" not in p_pub.stdout:
-                        lines = [ln.strip() for ln in (p_pub.stdout + "\n" + p_pub.stderr).splitlines() if ln.strip()]
-                        pub_failed_msg = lines[-1][:260] if lines else f"rc={p_pub.returncode}"
-                except subprocess.TimeoutExpired:
+                pub_runner = td_p / "_pub_runner.py"
+                pub_runner.write_text(
+                    _AUDIT_GUARD_SNIPPET
+                    + "\nimport os, posix, sys\n"
+                    "os.unlink(__file__)\n"
+                    "if os.getcwd() not in sys.path: sys.path.insert(0, os.getcwd())\n"
+                    "_no_exit = lambda code=0: (_ for _ in ()).throw(SystemExit(code))\n"
+                    "os._exit = _no_exit; posix._exit = _no_exit\n"
+                    "_sp_install_audit_jail(os.getcwd())\n"
+                    "exec(compile(open('test_public.py', encoding='utf-8').read(), 'test_public.py', 'exec'), {'__name__': '__main__'})\n",
+                    encoding="utf-8",
+                )
+                rc_p, out_p_txt, err_p_txt, to_p = _run_isolated_pg(
+                    [sys.executable, "-E", "-s", "-B", str(pub_runner)],
+                    cwd=str(work_p),
+                    env=clean_env,
+                    timeout_s=min(timeout_s, 5.0),
+                    cpu_lim=cpu_lim,
+                )
+                if to_p:
                     pub_failed_msg = "public_examples_timeout"
+                elif rc_p != 0 or "PUBLIC_EXAMPLES_OK" not in out_p_txt:
+                    lines = [ln.strip() for ln in (out_p_txt + "\n" + err_p_txt).splitlines() if ln.strip()]
+                    pub_failed_msg = lines[-1][:260] if lines else f"rc={rc_p}"
 
-            # Cryptographic per-call 128-bit nonce makes static `print("ALL_OK")` and `os._exit(0)` earn 0.0!
-            nonce = os.urandom(16).hex()
-            nonce_tag = f"SPLITA_NONCE_OK:{nonce}"
             harness_src = str(checks.get("harness") or task.get("tests") or "")
             if not harness_src.strip():
                 return {"passed": False, "reward": 0.0, "r_proc": 0.0, "reason": "missing_harness", "elapsed_s": round(time.time() - t0, 3)}
-            patched_harness = (
-                "import os as _sp_os, sys as _sp_sys\n"
-                "if _sp_os.getcwd() not in _sp_sys.path: _sp_sys.path.insert(0, _sp_os.getcwd())\n"
-                "if hasattr(_sp_sys, 'set_int_max_str_digits'): _sp_sys.set_int_max_str_digits(0)\n"
-                "_sp_real_stdout = _sp_sys.stdout\n"
-                "_sp_os._exit = lambda code=0: (_ for _ in ()).throw(SystemExit(code))\n"
-                + harness_src.replace('print("ALL_OK", file=_REAL_OUT)', f'print("{nonce_tag}", file=_REAL_OUT)')
-                             .replace('print("ALL_OK")', f'print("{nonce_tag}", file=_sp_real_stdout)')
-            )
-            if nonce_tag not in patched_harness:
-                patched_harness += f'\nprint("{nonce_tag}", file=_sp_real_stdout)\n'
 
+            # Nonce is NEVER written inside `_harness_runner.py` or kept in candidate-accessible files:
+            # instead, `_harness_runner.py` unlinks itself + `harness_body.py` BEFORE arming the audit jail and
+            # writes a 128-bit secret token read from an unlinked file ONLY after `try: exec(...)` completes without BaseException!
+            nonce = os.urandom(16).hex()
+            nonce_tag = f"SPLITA_NONCE_OK:{nonce}"
+            nonce_p = td_p / "_nonce.txt"
+            body_p = td_p / "_hbody.py"
+            nonce_p.write_text(nonce_tag, encoding="utf-8")
+            clean_body = (
+                harness_src.replace('print("ALL_OK", file=_REAL_OUT)', "pass")
+                           .replace('print("ALL_OK")', "pass")
+            )
+            body_p.write_text(clean_body, encoding="utf-8")
+
+            runner_code = (
+                _AUDIT_GUARD_SNIPPET
+                + f'''
+import os as _sp_os, posix as _sp_posix, sys as _sp_sys
+_sp_os.unlink(__file__)
+_sp_nonce = open({str(nonce_p)!r}, encoding="utf-8").read()
+_sp_os.unlink({str(nonce_p)!r})
+_sp_hsrc = open({str(body_p)!r}, encoding="utf-8").read()
+_sp_os.unlink({str(body_p)!r})
+if _sp_os.getcwd() not in _sp_sys.path:
+    _sp_sys.path.insert(0, _sp_os.getcwd())
+if hasattr(_sp_sys, "set_int_max_str_digits"):
+    _sp_sys.set_int_max_str_digits(0)
+_sp_real_stdout = _sp_sys.stdout
+_sp_real_exit = _sp_posix._exit
+_no_exit = lambda code=0: (_ for _ in ()).throw(SystemExit(code))
+_sp_os._exit = _no_exit
+_sp_posix._exit = _no_exit
+_sp_code_obj = compile(_sp_hsrc, "_harness", "exec")
+del _sp_hsrc
+_sp_install_audit_jail(_sp_os.getcwd())
+try:
+    _sp_ns = {{"__name__": "__main__"}}
+    exec(_sp_code_obj, _sp_ns, _sp_ns)
+except BaseException as _sp_e:
+    _sp_sys.stderr.write("EXC_CLASS:" + type(_sp_e).__name__ + "\\n")
+    _sp_sys.stderr.flush()
+    _sp_real_exit(1)
+_sp_real_stdout.write("\\n" + _sp_nonce + "\\n")
+_sp_real_stdout.flush()
+'''
+            )
             runner_p = td_p / "_harness_runner.py"
-            runner_p.write_text(patched_harness, encoding="utf-8")
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "-E", "-s", "-B", str(runner_p)],
-                    cwd=str(work_p),
-                    env=clean_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                    preexec_fn=_child_preexec(cpu_lim),
-                )
-            except subprocess.TimeoutExpired:
+            runner_p.write_text(runner_code, encoding="utf-8")
+            rc_h, out_h, err_h, to_h = _run_isolated_pg(
+                [sys.executable, "-E", "-s", "-B", str(runner_p)],
+                cwd=str(work_p),
+                env=clean_env,
+                timeout_s=timeout_s,
+                cpu_lim=cpu_lim,
+            )
+            if to_h:
                 return {
                     "passed": False,
                     "reward": 0.0,
                     "r_proc": 0.0,
                     "reason": "timeout",
-                    "first_failure": {"scope": "public" if pub_failed_msg else "hidden", "diagnostic": pub_failed_msg or "timeout"},
+                    "first_failure": {"scope": "public" if pub_failed_msg else "hidden", "diagnostic": pub_failed_msg or "Timeout"},
                     "elapsed_s": round(time.time() - t0, 3),
                 }
 
-            ok = (proc.returncode == 0) and (nonce_tag in proc.stdout) and (pub_failed_msg is None)
+            out_lines = [ln.strip() for ln in out_h.splitlines() if ln.strip()]
+            trailing_nonce_ok = bool(out_lines) and (out_lines[-1] == nonce_tag)
+            ok = (rc_h == 0) and trailing_nonce_ok and (pub_failed_msg is None)
             diag = None
             if not ok:
                 if pub_failed_msg:
                     diag = {"scope": "public", "diagnostic": pub_failed_msg}
                 else:
-                    # Sanitize stderr so hidden expected literals after `==` in assertion lines are never leaked!
-                    err_lines = [ln.strip() for ln in (proc.stderr + "\n" + proc.stdout).splitlines() if ln.strip() and nonce not in ln]
-                    exc_line = "AssertionError_or_CheckFailed"
-                    for ln in reversed(err_lines):
-                        if any(k in ln for k in ("Error", "Exception", "Failed")):
-                            exc_line = ln.split("==")[0].split("!=")[0][:140].strip()
+                    # Emit ONLY exception class name on hidden failures (zero expected values or hidden inputs!)
+                    exc_cls = "AssertionError"
+                    for ln in reversed(err_h.splitlines()):
+                        if ln.startswith("EXC_CLASS:"):
+                            exc_cls = ln.split(":", 1)[1].strip()[:48]
                             break
-                    diag = {"scope": "hidden", "diagnostic": f"{exc_line} (hidden expected output redacted)"}
+                    diag = {"scope": "hidden", "diagnostic": exc_cls}
             return {
                 "passed": ok,
                 "reward": 1.0 if ok else 0.0,
@@ -586,7 +701,7 @@ def counterexample(task: dict[str, Any], candidate: str | dict[str, str] | None 
         if "input_preview" in ff:
             return f"Public check #{ff['index']} failed on input={ff['input_preview']} -> got {ff['got_preview']}, expected {ff['expected_public']}"
         return f"Public check failed: {ff.get('diagnostic', '')}"
-    return f"Public checks passed; hidden check failed: {ff.get('diagnostic', 'wrong_answer (hidden expected output redacted)')}"
+    return f"Public checks passed; hidden check failed ({ff.get('diagnostic', 'CheckFailed')})"
 
 
 def legacy_view(task: dict[str, Any]) -> dict[str, Any]:
@@ -611,7 +726,7 @@ def _selftest() -> None:
     except ValueError:
         pass
 
-    # 2. Nested directory materialization + func_io verification + anti-identity + anti-constant + hidden redaction
+    # 2. Nested directory + func_io + external file-read jail + hidden redaction
     t_fio = {
         "id": "selftest_fio",
         "family": "synth_func",
@@ -626,14 +741,17 @@ def _selftest() -> None:
         "limits": {"timeout_s": 4.0},
     }
     assert verify(t_fio, "def solve(n: int) -> int:\n    return 0\n")["reason"] == "unchanged_starter_or_buggy"
+    assert verify(t_fio, {"test_public.py": "print('PUBLIC_EXAMPLES_OK')\n"})["reason"] == "unchanged_starter_or_buggy"
     assert verify(t_fio, "def solve(n: int) -> int:\n    return 4\n")["reason"] == "constant_or_trivial_stub"
+    # Candidate trying to read `/etc/hosts` or external JSONL MUST be blocked by audit jail!
+    assert not verify(t_fio, "def solve(n: int) -> int:\n    _ = open('/etc/hosts').read()\n    return n * n\n")["passed"]
     r_half = verify(t_fio, "def solve(n: int) -> int:\n    return n * n if n < 10 else n + 1\n")
     assert not r_half["passed"]
     ce_hid = counterexample(t_fio, "def solve(n: int) -> int:\n    return n * n if n < 10 else n + 1\n")
-    assert "121" not in ce_hid and "169" not in ce_hid, f"Hidden expected leaked in counterexample: {ce_hid}"
+    assert "121" not in ce_hid and "169" not in ce_hid
     assert verify(t_fio, "def solve(n: int) -> int:\n    return n * n\n")["passed"]
 
-    # 3. Nonce anti-cheat on func_harness (`print("ALL_OK")` and `os._exit(0)` MUST fail!)
+    # 3. Nonce & self-unlink anti-cheat on func_harness (`sys.argv[0]` read + `sys.exit(0)`, `posix._exit(0)`, `AssertionError` msg leak)
     t_harn = {
         "id": "selftest_harness",
         "family": "repofix",
@@ -643,14 +761,16 @@ def _selftest() -> None:
         },
         "checks": {
             "kind": "func_harness",
-            "harness": "from solution import f\nassert f(2) == 3\nassert f(10) == 11\nprint(\"ALL_OK\")\n",
+            "harness": "from solution import f\nassert f(2) == 3\nassert f(10) == 11, 'SECRET_EXPECTED_11_LEAK'\nprint(\"ALL_OK\")\n",
         },
     }
-    assert not verify(t_harn, 'print("PUBLIC_EXAMPLES_OK")\nprint("ALL_OK")\ndef f(x): return x - 1\n')["passed"]
-    assert not verify(t_harn, 'import os\ndef f(x):\n    print("ALL_OK")\n    os._exit(0)\n')["passed"]
+    assert not verify(t_harn, "import sys\nprint(open(sys.argv[0]).read())\nsys.exit(0)\n")["passed"]
+    assert not verify(t_harn, 'import posix\ndef f(x):\n    print("ALL_OK")\n    posix._exit(0)\n')["passed"]
+    ce_harn = counterexample(t_harn, "def f(x):\n    return 3 if x == 2 else 999\n")
+    assert "SECRET_EXPECTED_11_LEAK" not in ce_harn and "11" not in ce_harn, f"Leaked assertion msg: {ce_harn}"
     assert verify(t_harn, "def f(x):\n    return x + 1\n")["passed"]
 
-    # 4. Stdio mode + anti-stub R_proc == 0
+    # 4. Stdio mode + audit jail + anti-stub R_proc == 0
     t_std = {
         "id": "selftest_stdio",
         "family": "synth_stdio",
@@ -662,10 +782,11 @@ def _selftest() -> None:
             "hidden": [{"input": f"{k}\n", "output": f"{2*k}\n"} for k in range(4, 14)],
         },
     }
+    assert not verify(t_std, "import sys\nopen('/etc/hosts').read()\nprint(2 * int(sys.stdin.read().strip()))\n")["passed"]
     r_const = verify(t_std, "import sys\nn = int(sys.stdin.read())\nprint(6 if n == 3 else 8)\n")
     assert not r_const["passed"] and r_const["r_proc"] == 0.0
     assert verify(t_std, "import sys\nprint(2 * int(sys.stdin.read().strip()))\n")["passed"]
-    print("SPLITA_SELFTEST_OK")
+    print("SPLITA_HARDENED_SELFTEST_OK")
 
 
 def main() -> None:
